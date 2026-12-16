@@ -240,6 +240,10 @@ def register(ctx) -> None:
 # guards assume a POSIX shell on Windows (Git Bash). Under this backend that
 # is false: their bash-syntax probes die in powershell.exe, and the `&`
 # background guard misreads the PowerShell call operator.
+#
+# Backend detection happens AT CALL TIME, not at register(): plugin load runs
+# before the gateway config is fully live, so a register-time check reads the
+# backend as unset and skips (observed 2026-12-15 21:33 boot).
 # ---------------------------------------------------------------------------
 
 _PATCH_MARKER = "_hermes_ps_compat_patched"
@@ -265,7 +269,8 @@ def _fix_native_file_io() -> None:
     "Terminal environment unavailable: could not stat <path>". The shell-free
     Python fast path is gated on ``sys.platform != "win32"`` because the
     Git-Bash backend holds MSYS-style paths there; this backend holds NATIVE
-    paths, so the fast path is correct. Enable it for envs this plugin makes."""
+    paths, so the fast path is correct. Enable it for envs this plugin makes
+    (call-time env marker, no config dependency)."""
     from tools.builtin.files.operations import Shell
     if getattr(Shell, _PATCH_MARKER, False):
         return
@@ -286,15 +291,19 @@ def _fix_amp_guard() -> None:
     powershell.exe ``& exe args`` is the CALL OPERATOR (synchronous) and a
     trailing ``&`` is a parse error, so every ``&`` hit is a false positive
     under this backend. Re-evaluate the guidance without the ``&`` entry
-    (nohup/disown and long-lived-server rules keep working)."""
+    (nohup/disown and long-lived-server rules keep working). Backend check is
+    per-call: under a bash backend the original guard runs unchanged."""
     import tools.terminal_tool as tt
     import tools.terminal_tool_guards as tg
     if getattr(tt, _PATCH_MARKER, False):
         return
+    orig = tt._foreground_background_guidance
     no_amp = [(pred, msg) for pred, msg in tg._FOREGROUND_GUIDANCE
               if not msg.startswith("Foreground command uses '&'")]
 
     def patched(command):
+        if not _backend_is_powershell():
+            return orig(command)
         if tg._looks_like_help_or_version_command(command):
             return None
         unquoted = tg._strip_quotes(command)
@@ -307,10 +316,6 @@ def _fix_amp_guard() -> None:
 def _install_compat_fixes() -> None:
     """Apply the core compat patches; called from register() at gateway load."""
     if os.name != "nt" or _compat_disabled():
-        return
-    if not _backend_is_powershell():
-        logger.info("powershell-terminal: terminal.backend is not %r; compat fixes skipped",
-                    BACKEND_NAME)
         return
     for fix in (_fix_native_file_io, _fix_amp_guard):
         try:
