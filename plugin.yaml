@@ -1,0 +1,5 @@
+name: powershell-terminal
+version: 1.0.0
+description: "Registers a `powershell` terminal backend for Windows: commands run in powershell.exe on the host (no Git Bash, so bash never eats $vars and MSYS never mangles flags). Set terminal.backend=powershell to use it."
+author: "ponzles + Hermes"
+license: MIT
