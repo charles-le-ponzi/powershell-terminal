@@ -23,6 +23,7 @@ from __future__ import annotations
 import contextlib
 import logging
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -256,8 +257,10 @@ def _compat_disabled() -> bool:
 
 def _backend_is_powershell() -> bool:
     try:
-        from hermes_cli.config import get_config_value
-        return str(get_config_value("terminal.backend") or "").strip().lower() == BACKEND_NAME
+        from hermes_cli.config import load_config
+        cfg = load_config() or {}
+        term = cfg.get("terminal") or {}
+        return str(term.get("backend") or "").strip().lower() == BACKEND_NAME
     except Exception:
         return False
 
@@ -317,9 +320,70 @@ def _install_compat_fixes() -> None:
     """Apply the core compat patches; called from register() at gateway load."""
     if os.name != "nt" or _compat_disabled():
         return
-    for fix in (_fix_native_file_io, _fix_amp_guard):
+    for fix in (_fix_native_file_io, _fix_amp_guard, _fix_heredoc_mask):
         try:
             fix()
             logger.info("powershell-terminal: compat fix installed: %s", fix.__name__)
         except Exception:
             logger.exception("powershell-terminal: compat fix failed: %s", fix.__name__)
+
+
+_PS_INERT_WRITERS = re.compile(
+    r'(?i)^\s*(?:[A-Za-z_][\w]*=\S*\s+)*(?:Set-Content|Add-Content|Out-File|New-Item|Write-Output'
+    r'|Copy-Item|Move-Item|cp|mv)(?=\s|$)')
+_PS_PIPE_WRITER = re.compile(r'(?i)^\s*\|\s*(?:Set-Content|Add-Content|Out-File)(?:\s|$)')
+
+
+def _mask_ps_here_strings(command: str) -> str:
+    """Blank the body of PowerShell single-quoted here-strings (@'...'@) that
+    are inert file-write payloads, so the gateway-lifecycle guard's substring
+    scan does not fire on documentation text. Fail closed: only mask when the
+    opener is single-quoted, the terminator is at column 0, the head has no
+    $()/backtick substitution, nothing executable follows the terminator
+    (;, &&, ||, &) and the consumer is an inert writer (direct or piped)."""
+    opener = chr(64) + chr(39)
+    if opener not in command:
+        return command
+    out = command
+    for _ in range(64):
+        m = re.search(re.escape(opener), out)
+        if not m:
+            break
+        head, tail = out[:m.start()], out[m.end():]
+        if not re.match(r'^ *(?:\r?\n)', tail):
+            break
+        if chr(36) + '(' in head or chr(96) in head:
+            break
+        term = re.search(r"(?m)^'@", out[m.end():])
+        if not term:
+            break
+        be = m.end() + term.start()
+        after = out[m.end() + term.end():]
+        if re.match(r'^\s*(?:;|&&|\|\||&)', after):
+            break
+        if not (_PS_INERT_WRITERS.search(head) or _PS_PIPE_WRITER.search(after)):
+            break
+        out = out[:m.end()] + '\n' * out[m.end():be].count('\n') + out[be:]
+    return out
+
+
+def _fix_heredoc_mask() -> None:
+    """The gateway-lifecycle guard substring-matches restart/stop/uninstall
+    command text even inside inert file-write payloads (docs written via
+    here-strings). Core already masks inert BASH heredoc bodies before
+    scanning (approval.detection.shell_heredoc.strip_inert_heredoc_bodies);
+    teach the same mask about PowerShell single-quoted here-strings consumed
+    by inert writers. Guard imports the function lazily at call time, so the
+    module-attribute patch binds. Backend-gated per call; fail closed."""
+    import approval.detection.shell_heredoc as sh
+    if getattr(sh, _PATCH_MARKER, False):
+        return
+    orig = sh.strip_inert_heredoc_bodies
+
+    def patched(cmd, *, mask_code_consumers=True):
+        if _backend_is_powershell():
+            cmd = _mask_ps_here_strings(cmd)
+        return orig(cmd, mask_code_consumers=mask_code_consumers)
+
+    sh.strip_inert_heredoc_bodies = patched
+    setattr(sh, _PATCH_MARKER, True)
