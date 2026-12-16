@@ -98,6 +98,7 @@ class PowerShellEnvironment(BaseEnvironment):
         self._prefer_nonlogin = True     # login shell is a bash concept
         self._stdin_mode = "pipe"        # stdin flows to the process, no heredoc
         self._secret_handoff = None
+        self._hermes_ps_shell = True     # compat marker (see _install_compat_fixes)
 
     # --- path quoting: host paths, no MSYS conversion ---
     def _quote_shell_path(self, path: str) -> str:
@@ -231,3 +232,89 @@ def register(ctx) -> None:
         logger.info("powershell-terminal: registered %r backend", BACKEND_NAME)
     except Exception:
         logger.exception("powershell-terminal: registration failed")
+    _install_compat_fixes()
+
+# ---------------------------------------------------------------------------
+# Core compatibility fixes (harness-fixes pattern: guarded monkey-patches,
+# env kill switch, idempotent markers). The core file tools and the terminal
+# guards assume a POSIX shell on Windows (Git Bash). Under this backend that
+# is false: their bash-syntax probes die in powershell.exe, and the `&`
+# background guard misreads the PowerShell call operator.
+# ---------------------------------------------------------------------------
+
+_PATCH_MARKER = "_hermes_ps_compat_patched"
+
+
+def _compat_disabled() -> bool:
+    val = os.getenv("HERMES_PS_TERMINAL_COMPAT", "").strip().lower()
+    return val in ("0", "false", "no", "off")
+
+
+def _backend_is_powershell() -> bool:
+    try:
+        from hermes_cli.config import get_config_value
+        return str(get_config_value("terminal.backend") or "").strip().lower() == BACKEND_NAME
+    except Exception:
+        return False
+
+
+def _fix_native_file_io() -> None:
+    """read_file/search_files/write_file probe the host with POSIX one-liners
+    (``if [ -f ]``/``wc -c`` stat probes, ``mktemp``/``readlink`` write wrappers).
+    Under powershell.exe they fail to parse, which core reports as
+    "Terminal environment unavailable: could not stat <path>". The shell-free
+    Python fast path is gated on ``sys.platform != "win32"`` because the
+    Git-Bash backend holds MSYS-style paths there; this backend holds NATIVE
+    paths, so the fast path is correct. Enable it for envs this plugin makes."""
+    from tools.builtin.files.operations import Shell
+    if getattr(Shell, _PATCH_MARKER, False):
+        return
+    orig = Shell.native_read_enabled
+
+    def patched(self):
+        if getattr(self.env, "_hermes_ps_shell", False) and self.host_fs:
+            flag = os.environ.get("HERMES_NATIVE_FILE_READ", "1").strip().lower()
+            return flag not in ("0", "false", "no", "off")
+        return orig(self)
+
+    Shell.native_read_enabled = patched
+    setattr(Shell, _PATCH_MARKER, True)
+
+
+def _fix_amp_guard() -> None:
+    """The foreground guard rejects ``cmd &`` as shell backgrounding. In
+    powershell.exe ``& exe args`` is the CALL OPERATOR (synchronous) and a
+    trailing ``&`` is a parse error, so every ``&`` hit is a false positive
+    under this backend. Re-evaluate the guidance without the ``&`` entry
+    (nohup/disown and long-lived-server rules keep working)."""
+    import tools.terminal_tool as tt
+    import tools.terminal_tool_guards as tg
+    if getattr(tt, _PATCH_MARKER, False):
+        return
+    no_amp = [(pred, msg) for pred, msg in tg._FOREGROUND_GUIDANCE
+              if not msg.startswith("Foreground command uses '&'")]
+
+    def patched(command):
+        if tg._looks_like_help_or_version_command(command):
+            return None
+        unquoted = tg._strip_quotes(command)
+        return next((msg for pred, msg in no_amp if pred(unquoted)), None)
+
+    tt._foreground_background_guidance = patched
+    setattr(tt, _PATCH_MARKER, True)
+
+
+def _install_compat_fixes() -> None:
+    """Apply the core compat patches; called from register() at gateway load."""
+    if os.name != "nt" or _compat_disabled():
+        return
+    if not _backend_is_powershell():
+        logger.info("powershell-terminal: terminal.backend is not %r; compat fixes skipped",
+                    BACKEND_NAME)
+        return
+    for fix in (_fix_native_file_io, _fix_amp_guard):
+        try:
+            fix()
+            logger.info("powershell-terminal: compat fix installed: %s", fix.__name__)
+        except Exception:
+            logger.exception("powershell-terminal: compat fix failed: %s", fix.__name__)

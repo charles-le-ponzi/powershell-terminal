@@ -48,3 +48,24 @@ native exit-code propagation, missing-command nonzero, dead-cwd fallback.
 ## License
 
 MIT — see LICENSE. Author: ponzles (with Hermes Agent).
+## Core compatibility fixes
+
+The core file tools and terminal guards assume a POSIX shell on Windows
+(Git Bash). Under `powershell` those assumptions break, so `register()`
+installs two guarded monkey-patches (kill switch: `HERMES_PS_TERMINAL_COMPAT=0`,
+applied only when `terminal.backend = powershell`):
+
+- **Native file I/O** — `read_file` / `search_files` / `write_file` probe the
+  host with bash one-liners (`[ -f ]`, `wc -c`, `mktemp`/`readlink` write
+  wrappers) that powershell.exe cannot parse, surfacing as "Terminal
+  environment unavailable: could not stat <path>". The shell-free Python fast
+  path is re-enabled for environments this plugin creates (paths are native
+  Windows paths, not MSYS), so file tools work under PowerShell.
+- **`&` guard** — the foreground guard rejects `cmd &` as shell backgrounding;
+  in PowerShell `& exe args` is the synchronous *call operator* and a trailing
+  `&` is a parse error, so the `&` rule is dropped for this backend while the
+  nohup/disown and long-lived-server rules stay.
+
+`hermes plugins validate` flags "no core override" for these patches — the
+same accepted exception as the `harness-fixes` plugin. Restart the gateway
+after enabling.
