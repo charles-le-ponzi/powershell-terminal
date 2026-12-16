@@ -1,0 +1,13 @@
+{
+  "version": 2,
+  "project": "powershell-terminal",
+  "budget": {
+    "max_rounds": 6,
+    "wall_clock_hours": 8,
+    "target_score": 100
+  },
+  "rounds": [],
+  "open_problems": [],
+  "queue": [],
+  "created_at": "2026-12-15T20:25:37"
+}

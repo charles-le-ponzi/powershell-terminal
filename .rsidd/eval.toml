@@ -1,0 +1,22 @@
+# eval.toml — powershell-terminal evaluator contract.
+# Weights sum to 100. Commands run in the project dir.
+
+[meta]
+version = 1
+project = "powershell-terminal"
+
+[[checks]]
+name = "standalone_tests"
+command = "C:/Users/edoud/AppData/Local/hermes/hermes-agent/.venv/Scripts/python.exe tests/standalone_test.py"
+weight = 60
+pass_criteria = "exit 0 (6/6 contract behaviors: $ survives, stdout visible, cwd observed, cd tracked, native exit code, missing-cmd nonzero, dead-cwd fallback)"
+
+[[checks]]
+name = "plugin_validate"
+command = "hermes plugins validate C:/Users/edoud/AppData/Local/hermes/plugins/powershell-terminal"
+weight = 40
+pass_criteria = "exit 0 and 'Validation passed'"
+
+[loopholes]
+# Known reward-hacking vectors get an entry (name + how it games the eval)
+# and are patched in the round they are found. None known yet.
